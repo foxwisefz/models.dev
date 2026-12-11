@@ -1,5 +1,5 @@
 import path from "node:path";
-import { readdirSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { z } from "zod";
 
 import { inferKimiFamily, ModelFamily, ModelFamilyValues } from "../../family.js";
@@ -102,7 +102,7 @@ const modalityMap: Record<string, SupportedModality | undefined> = {
 
 export const wandb = {
   id: "wandb",
-  name: "Weights & Biases",
+  name: "CoreWeave",
   modelsDir: "providers/wandb/models",
   deleteMissing: true,
   sourceID(model) {
@@ -111,7 +111,7 @@ export const wandb = {
   async fetchModels() {
     const response = await fetch(API_ENDPOINT);
     if (!response.ok) {
-      throw new Error(`W&B Inference request failed: ${response.status} ${response.statusText}`);
+      throw new Error(`CoreWeave Inference request failed: ${response.status} ${response.statusText}`);
     }
     return response.json();
   },
@@ -121,9 +121,12 @@ export const wandb = {
   translateModel(model, context) {
     const existing = context.existing(model.id);
     const baseModel = existing?.base_model ?? resolveWandbBaseModel(model.id);
+    const synced = buildWandbModel(model, existing, baseModel);
+    const v2Set = baseModel === undefined ? undefined : labMimeModalities(synced.modalities, labModalities(baseModel));
     return {
       id: model.id,
-      model: buildWandbModel(model, existing, baseModel),
+      model: synced,
+      ...(v2Set && { v2Set }),
     };
   },
 } satisfies SyncProvider<WandbModel>;
@@ -141,14 +144,14 @@ export function buildWandbModel(
   };
   const synced: SyncedFullModel = {
     name: normalizeName(model),
-    description: model.description ?? existing?.description,
-    family: resolveFamily(model),
+    // W&B describes every model today; a new standalone one without a description fails validation.
+    description: (model.description ?? existing?.description) as string,
+    family: existing?.family ?? resolveFamily(model),
     attachment: model.attachment,
     reasoning: model.reasoning,
-    // The endpoint is authoritative for reasoning controls: an explicit list
-    // (e.g. a toggle) means the capability is exposed, while reasoning without
-    // any options means reasoning is always on and cannot be disabled.
-    reasoning_options: model.reasoning ? model.reasoning_options ?? [] : undefined,
+    reasoning_options: model.reasoning
+      ? mergeReasoningOptions(model.reasoning_options ?? [], existing?.reasoning_options)
+      : undefined,
     temperature: model.temperature ?? true,
     tool_call: model.tool_call,
     structured_output: model.structured_output === true,
@@ -173,7 +176,24 @@ export function buildWandbModel(
   };
 
   if (baseModel === undefined) return synced;
-  return factorBaseModel(baseModel, synced, limit, existing?.base_model_omit);
+  // Model facts belong to the lab file; a base_model file only carries host fields.
+  const { family: _family, release_date: _release, last_updated: _updated, knowledge: _knowledge, open_weights: _open, ...host } = synced;
+  return factorBaseModel(baseModel, host, limit, existing?.base_model_omit);
+}
+
+// The endpoint is authoritative for on/off: a toggle means thinking can be
+// switched per request, while no options means it is always on. It never lists
+// effort levels, so an effort option authored in the TOML must survive the
+// sync instead of being wiped back to the bare endpoint list.
+export function mergeReasoningOptions(
+  endpoint: NonNullable<WandbModel["reasoning_options"]>,
+  existing: ExistingModel["reasoning_options"] | undefined,
+): NonNullable<WandbModel["reasoning_options"]> {
+  const effort = existing?.find((option) => option.type === "effort");
+  if (effort === undefined) return endpoint;
+  // An effort list containing "none" already expresses turning thinking off.
+  const toggleable = endpoint.some((option) => option.type === "toggle") && !effort.values.includes("none");
+  return [...(toggleable ? [{ type: "toggle" as const }] : []), effort];
 }
 
 function buildCost(
@@ -218,6 +238,40 @@ function normalizeModalities(values: string[]): SupportedModality[] {
     .map((value) => modalityMap[value.toLowerCase()])
     .filter((value): value is SupportedModality => value !== undefined);
   return [...new Set(normalized)];
+}
+
+// The catalog lists modality kinds only (image, video). Each kind the file still
+// sets after factoring takes the lab's MIME types of that kind, or the generic
+// kind when the lab lists none.
+export function labMimeModalities(
+  modalities: Partial<Record<"input" | "output", string[]>> | undefined,
+  lab: Partial<Record<"input" | "output", string[]>>,
+): Record<string, string[]> | undefined {
+  const set: Record<string, string[]> = {};
+  for (const direction of ["input", "output"] as const) {
+    const kinds = modalities?.[direction];
+    if (kinds === undefined) continue;
+    set[`modalities.${direction}`] = kinds.flatMap((kind) => {
+      const exact = (lab[direction] ?? []).filter((item) => item !== kind && kindOf(item) === kind);
+      return exact.length > 0 ? exact : [kind];
+    });
+  }
+  return Object.keys(set).length > 0 ? set : undefined;
+}
+
+function kindOf(item: string) {
+  return item === "application/pdf" ? "pdf" : item.split("/")[0]!;
+}
+
+function labModalities(modelID: string): Partial<Record<"input" | "output", string[]>> {
+  try {
+    const lab = Bun.TOML.parse(readFileSync(path.join(MODELS_DIR, `${modelID}.toml`), "utf8")) as {
+      modalities?: Partial<Record<"input" | "output", string[]>>;
+    };
+    return lab.modalities ?? {};
+  } catch {
+    return {};
+  }
 }
 
 function normalizeInterleaved(

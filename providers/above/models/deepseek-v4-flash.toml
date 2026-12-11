@@ -1,28 +1,37 @@
-# Passthrough to the official DeepSeek API.
-# Toggle: `thinking.type = enabled|disabled`; effort: `reasoning_effort = low|high|max`
-# (Flash maps requested low→low). https://api-docs.deepseek.com/guides/thinking_mode/
-# Off-peak rate from the CURRENT DeepSeek price sheet effective 2026-08-16
-# (flash $0.22/$0.007/$0.66, pro $0.66/$0.022/$1.98 off-peak) plus a flat 10%;
-# peak (weekdays 01:00-04:00 and 06:00-10:00 UTC, Beijing-time weekends
-# off-peak) is 2x. https://api-docs.deepseek.com/quick_start/pricing/
-# (accessed 2026-08-29; note first-party catalog entries predate 2026-08-16).
-# Toggle verified end-to-end on this host 2026-08-29.
-# Reasoning tokens billed at the output rate.
-base_model = "deepseek/deepseek-v4-flash-0731"
+# Legacy alias, kept because above.dev still serves this id. Requests to
+# `deepseek-v4-flash` are accepted and served by DeepSeek-V4.1-Flash at the
+# same price as `deepseek-v4.1-flash`, which is the id published from
+# 2026-09-25. Same convention as providers/deepseek/models/deepseek-v4-flash.toml.
+# Reasoning controls are forwarded verbatim to DeepSeek:
+# Toggle: thinking.type = enabled|disabled
+# Effort: reasoning_effort = low|high|max
+# Sources:
+#   https://api-docs.deepseek.com/quick_start/pricing  (upstream Flash rate,
+#     off-peak; peak is 2x on weekdays 01:00-04:00 and 06:00-10:00 UTC)
+#   https://above.dev/docs  (flat x1.10 on every upstream rate; the docs table
+#     lists deepseek-v4-flash as an accepted alternative id)
+# Peak pricing: base prices are off-peak; the multiplier doubles them on weekday peak hours
+# (01:00-04:00 and 06:00-10:00 UTC, Monday-Friday), per https://above.dev/llms.txt (checked 2026-10-21).
+schema = 2
+base_model = "deepseek/deepseek-v4.1-flash"
 name = "DeepSeek V4 Flash"
+status = "deprecated"
 
-[[reasoning_options]]
-type = "toggle"
+[capabilities]
+reasoning = { supported = true, toggle = true, effort = ["low", "high", "max"] }
+structured_output = true
 
-[[reasoning_options]]
-type = "effort"
-values = ["low", "high", "max"]
+[api.chat-completions]
+compatibility = { reasoning_field = "reasoning_content" }
 
-[interleaved]
-field = "reasoning_content"
+[cost.text.input]
+price = 0.165
+cache = { read = 0.0033 }
 
-[cost]
-input = 0.242
-output = 0.726
-reasoning = 0.726
-cache_read = 0.0077
+[cost.text.output]
+price = 0.66
+reasoning = 0.66
+
+[[cost.multipliers]]
+when = { utc_days = { in = ["mon", "tue", "wed", "thu", "fri"] }, any = [{ all = [{ utc_hours = { gte = "01:00" } }, { utc_hours = { lt = "04:00" } }] }, { all = [{ utc_hours = { gte = "06:00" } }, { utc_hours = { lt = "10:00" } }] }] }
+factor = 2

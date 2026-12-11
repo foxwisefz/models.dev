@@ -1,8 +1,9 @@
 import { z } from "zod";
 
 import { ModelFamily } from "./family";
+import { MODEL_TYPES } from "./filter";
 
-type JsonValue =
+export type JsonValue =
   | string
   | number
   | boolean
@@ -10,7 +11,7 @@ type JsonValue =
   | { [key: string]: JsonValue }
   | JsonValue[];
 
-const JsonValue: z.ZodType<JsonValue> = z.lazy(() =>
+export const JsonValue: z.ZodType<JsonValue> = z.lazy(() =>
   z.union([
     z.string(),
     z.number(),
@@ -81,8 +82,6 @@ const Cost = z.object({
     .number()
     .min(0, "Cache write price cannot be negative")
     .optional(),
-  input_image: z.number().min(0, "Image input price cannot be negative").optional(),
-  input_video: z.number().min(0, "Video input price cannot be negative").optional(),
   input_audio: z
     .number()
     .min(0, "Audio input price cannot be negative")
@@ -112,7 +111,7 @@ const OutputCost = Cost.extend({
   tiers: z.array(CostTier).optional(),
 }).strict();
 
-const DateString = z
+export const DateString = z
   .string()
   .regex(/^\d{4}-\d{2}(-\d{2})?$/, {
     message: "Must be in YYYY-MM or YYYY-MM-DD format",
@@ -149,6 +148,8 @@ const DateString = z
   );
 
 const Modality = z.enum(["text", "audio", "image", "video", "pdf"]);
+
+export const ModelType = z.enum(MODEL_TYPES);
 
 const Modalities = z
   .object({
@@ -221,6 +222,7 @@ export const BenchmarkResult = z
 
 const ModelMetadataBase = z.object({
   id: z.string(),
+  type: ModelType.optional(),
   name: z.string().min(1, "Model name cannot be empty"),
   description: z.string().min(1, "Model description cannot be empty"),
   family: ModelFamily.optional(),
@@ -247,6 +249,7 @@ export type ModelMetadata = z.infer<typeof ModelMetadata>;
 
 const ModelBase = z.object({
   id: z.string(),
+  type: ModelType.optional(),
   name: z.string().min(1, "Model name cannot be empty"),
   description: z.string().min(1, "Model description cannot be empty"),
   family: ModelFamily.optional(),
@@ -361,6 +364,8 @@ function refineModel<
 export const ModelShape = z
   .object({
     ...ModelBase.shape,
+    /** Canonical lab/model ID for this provider offering, when linked to model metadata. */
+    canonical_model_id: z.string().optional(),
     cost: OutputCost.optional(),
   })
   .strict();

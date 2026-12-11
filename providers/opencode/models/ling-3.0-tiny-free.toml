@@ -1,25 +1,26 @@
+# Toggle: thinking.type = enabled|disabled
+# Thinking toggle follows the first-party providers/bailing/models/Ling-3.0-tiny.toml (3.0 series: thinking on by default, can be
+#   disabled); Zen passes requests through (not re-verified: deprecated).
+# Context: Zen serves the 256K YaRN window the model card's evals use; the lab file keeps the native 131,072.
+schema = 2
+base_model = "inclusionai/ling-3.0-tiny"
 name = "Ling-3.0-tiny Free"
 description = "Compact MoE model for responsive agents, instruction following, and multi-turn conversations"
-family = "ling"
-release_date = "2026-08-06"
-last_updated = "2026-08-06"
-attachment = false
-reasoning = true
-temperature = true
-tool_call = true
-structured_output = false
-open_weights = false
+family = "ling-tiny-free"
 status = "deprecated"
-reasoning_options = []
 
-[cost]
-input = 0
-output = 0
+[capabilities]
+reasoning = { supported = true, toggle = true, default = { type = "toggle", value = true } }
+structured_output = false
 
 [limit]
 context = 262_144
-output = 32_768
 
-[modalities]
-input = ["text"]
-output = ["text"]
+[api.chat-completions]
+base_url = "https://opencode.ai/inference/openai/v1"
+
+[cost.text.input]
+price = 0
+
+[cost.text.output]
+price = 0

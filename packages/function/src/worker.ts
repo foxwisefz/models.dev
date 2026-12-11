@@ -1,8 +1,21 @@
+import {
+  filterCatalogByModelType,
+  filterModelsByModelType,
+  filterProvidersByModelType,
+  InvalidModelTypeError,
+  MODEL_TYPES,
+  parseModelTypes,
+  prebuiltTypeSetSuffix,
+} from "@models.dev/core/src/filter.js";
+import type { ModelTypeValue } from "@models.dev/core/src/filter.js";
+import { hitEvent } from "@models.dev/core/src/hit.js";
+import { includedOptIn, optInSuffix } from "@models.dev/core/src/provider-view.js";
+
 export interface Env {
   ASSETS: any;
   PosthogToken: string;
-  LakeUrl: string;
-  LakeSecret: string;
+  LakeEndpoint: string;
+  LakeToken: string;
 }
 
 export default {
@@ -15,7 +28,6 @@ export default {
     const ip = request.headers.get("cf-connecting-ip") ?? undefined;
     const country = request.headers.get("cf-ipcountry") ?? undefined;
     const agent = request.headers.get("user-agent") ?? undefined;
-    const time = new Date().toISOString();
     if (agent?.includes("opencode") || agent?.includes("bun")) {
       ctx.waitUntil(
         fetch("https://us.i.posthog.com/i/v0/e/", {
@@ -38,37 +50,30 @@ export default {
       );
 
       ctx.waitUntil(
-        fetch(JSON.parse(env.LakeUrl).value, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${JSON.parse(env.LakeSecret).value}`,
-          },
-          body: JSON.stringify({
-            events: [
-              {
-                _datalake_key: "inference.event",
-                event_timestamp: time,
-                event_date: time.slice(0, 10),
-                event_type: "models.hit",
-                ip: string(ip),
-                ip_prefix: string(ipPrefix(ip)),
-                user_agent: string(agent),
-                cf_country: string(country),
-                path: string(url.pathname),
-              },
-            ],
-          }),
-        }),
+        sendHit(
+          JSON.parse(env.LakeEndpoint).value,
+          JSON.parse(env.LakeToken).value,
+          JSON.stringify([
+            hitEvent(new Date().toISOString(), {
+              method: request.method,
+              path: url.pathname,
+              useragent: agent,
+              ip,
+              cf_country: country,
+            }),
+          ]),
+        ),
       );
     }
 
     if (url.pathname === "/model-schema.json") {
-      const apiUrl = new URL(url);
-      apiUrl.pathname = "/_api.json";
-      const apiResponse = await env.ASSETS.fetch(
-        new Request(apiUrl.toString(), request),
+      const apiResponse = await catalogResponse(
+        url,
+        assetRequest(url, request, "GET"),
+        env,
+        "api",
       );
+      if (!apiResponse.ok) return apiResponse;
       const providers = (await apiResponse.json()) as Record<
         string,
         { models: Record<string, unknown> }
@@ -93,7 +98,8 @@ export default {
         },
       };
 
-      return new Response(JSON.stringify(schema, null, 2), {
+      const body = request.method === "HEAD" ? null : JSON.stringify(schema, null, 2);
+      return new Response(body, {
         headers: {
           "Content-Type": "application/json",
           "Cache-Control": "public, max-age=3600",
@@ -101,12 +107,18 @@ export default {
       });
     }
 
-    if (url.pathname === "/api.json") {
-      url.pathname = "/_api.json";
+    if (url.pathname === "/experimental/v2.0/api.json") {
+      return catalogResponse(url, request, env, "experimental_v2.0_api");
+    } else if (url.pathname === "/experimental/v2.0/index.json") {
+      return v2IndexResponse(url, request, env);
+    } else if (url.pathname.startsWith("/experimental/v2.0/providers/")) {
+      return v2ProviderResponse(url, request, env);
+    } else if (url.pathname === "/api.json") {
+      return catalogResponse(url, request, env, "api");
     } else if (url.pathname === "/models.json") {
-      url.pathname = "/_models.json";
+      return catalogResponse(url, request, env, "models");
     } else if (url.pathname === "/catalog.json") {
-      url.pathname = "/_catalog.json";
+      return catalogResponse(url, request, env, "catalog");
     } else if (
       url.pathname === "/" ||
       url.pathname === "/index.html" ||
@@ -117,23 +129,19 @@ export default {
       url.pathname = htmlRouteAssetPath(url.pathname);
     } else if (url.pathname.startsWith("/logos/")) {
       // Check if the specific provider logo exists in static assets
-      const logoResponse = await env.ASSETS.fetch(
-        new Request(url.toString(), request),
-      );
+      const logoResponse = await fetchAsset(env.ASSETS, assetRequest(url, request));
 
       if (logoResponse.status === 404) {
         // Fallback to default logo
         const defaultUrl = new URL(url);
         defaultUrl.pathname = "/logos/default.svg";
-        return await env.ASSETS.fetch(
-          new Request(defaultUrl.toString(), request),
-        );
+        return await fetchAsset(env.ASSETS, assetRequest(defaultUrl, request));
       }
 
       return logoResponse;
     }
 
-    const response = await env.ASSETS.fetch(new Request(url.toString(), request));
+    const response = await fetchAsset(env.ASSETS, assetRequest(url, request));
     if (response.status !== 404) return response;
 
     return new Response(null, {
@@ -142,6 +150,196 @@ export default {
     });
   },
 };
+
+// Assets never need the request body, and reusing it fails once it is consumed.
+function assetRequest(url: URL, request: Request, method = request.method) {
+  return new Request(url.toString(), { method, headers: request.headers });
+}
+
+// How long the assets binding gets to start answering. It normally answers in milliseconds. When a
+// region cannot read assets it has held requests for a minute and then answered 500, so give up early
+// and tell the client when to come back; clients keep the catalog they already have.
+export const ASSET_DEADLINE_MS = 5_000;
+
+// Only the wait for the response to start is bounded: a body already streaming is never cut off.
+export async function fetchAsset(
+  assets: { fetch(request: Request): Promise<Response> },
+  request: Request,
+  deadline = ASSET_DEADLINE_MS,
+) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), deadline);
+  try {
+    const response = await assets.fetch(
+      new Request(request, { signal: controller.signal }),
+    );
+    if (response.status < 500) return response;
+    await response.body?.cancel();
+    return unavailable();
+  } catch (error) {
+    if (!controller.signal.aborted) throw error;
+    return unavailable();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function unavailable() {
+  return new Response(null, {
+    status: 503,
+    headers: {
+      "Retry-After": "60",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+async function sendHit(endpoint: string, token: string, body: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      body,
+      signal: AbortSignal.timeout(5_000),
+    }).catch(() => undefined);
+    await response?.body?.cancel();
+    if (response?.ok) return;
+    const retryable =
+      !response || response.status === 429 || response.status >= 500;
+    if (!retryable || attempt === 2)
+      throw new Error(
+        `Lake hit delivery failed: ${response?.status ?? "network error"}`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 250 * 2 ** attempt));
+  }
+}
+
+function v2IndexResponse(url: URL, request: Request, env: Env) {
+  const assetUrl = new URL(url);
+  const view = optInSuffix(includedOptIn(url.searchParams));
+  assetUrl.pathname = `/_experimental_v2.0_index${view}.json`;
+  assetUrl.search = "";
+  return fetchAsset(env.ASSETS, assetRequest(assetUrl, request));
+}
+
+async function v2ProviderResponse(url: URL, request: Request, env: Env) {
+  const assetUrl = new URL(url);
+  assetUrl.search = "";
+  const response = await fetchAsset(env.ASSETS, assetRequest(assetUrl, request));
+  if (response.status !== 404) return response;
+  const body =
+    request.method === "HEAD" ? null : JSON.stringify({ error: "Provider not found" });
+  return new Response(body, {
+    status: 404,
+    headers: {
+      "Content-Type": "application/json",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+}
+
+type CatalogEndpoint = "api" | "models" | "catalog" | "experimental_v2.0_api";
+
+async function catalogResponse(
+  url: URL,
+  request: Request,
+  env: Env,
+  endpoint: CatalogEndpoint,
+) {
+  let filter;
+  try {
+    filter = parseModelTypes(url.searchParams.getAll("type").join(","));
+  } catch (error) {
+    if (!(error instanceof InvalidModelTypeError)) throw error;
+    return Response.json(
+      {
+        error: error.message,
+        allowed: [...MODEL_TYPES, "all"],
+      },
+      {
+        status: 400,
+        headers: { "Access-Control-Allow-Origin": "*" },
+      },
+    );
+  }
+
+  const assetUrl = new URL(url);
+  const suffix = filter === "default"
+    ? ""
+    : filter === "all"
+      ? "-all"
+      : filter.length === 1
+        ? `-${filter[0]}`
+        : endpoint === "experimental_v2.0_api"
+          ? prebuiltTypeSetSuffix(filter)
+          : undefined;
+  const view = endpoint === "experimental_v2.0_api"
+    ? optInSuffix(includedOptIn(url.searchParams))
+    : "";
+  assetUrl.pathname = `/_${endpoint}${view}${suffix ?? "-all"}.json`;
+  assetUrl.search = "";
+  // A filtered body depends only on the full file and the types, so its ETag is
+  // the file's ETag plus the types, and revalidation is passed to the file.
+  const tag = suffix === undefined ? `;type=${[...filter].sort().join(",")}` : "";
+  // A filtered HEAD response needs the full file to build its headers.
+  const head = request.method === "HEAD";
+  const forwarded = assetRequest(
+    assetUrl,
+    request,
+    head && suffix === undefined ? "GET" : request.method,
+  );
+  const conditional = request.headers.get("If-None-Match");
+  if (tag && conditional) {
+    forwarded.headers.set("If-None-Match", conditional.replaceAll(`${tag}"`, '"'));
+  }
+  const assetResponse = await fetchAsset(env.ASSETS, forwarded);
+  if (suffix !== undefined) return assetResponse;
+  const etag = assetResponse.headers.get("ETag")?.replace(/"$/, `${tag}"`);
+  if (assetResponse.status === 304) {
+    const headers = new Headers(assetResponse.headers);
+    if (etag) headers.set("ETag", etag);
+    return new Response(null, { status: 304, headers });
+  }
+  if (!assetResponse.ok) return assetResponse;
+
+  const value = await assetResponse.json();
+  const filtered = endpoint === "api" || endpoint === "experimental_v2.0_api"
+    ? filterProvidersByModelType(
+        value as Record<string, CatalogProvider>,
+        filter,
+      )
+    : endpoint === "models"
+      ? filterModelsByModelType(
+          value as Record<string, CatalogModel>,
+          filter,
+        )
+      : filterCatalogByModelType(
+          value as {
+            providers: Record<string, CatalogProvider>;
+            models: Record<string, CatalogModel>;
+          },
+          filter,
+        );
+
+  const headers = new Headers(assetResponse.headers);
+  headers.delete("Content-Length");
+  if (etag) headers.set("ETag", etag);
+  headers.set("Content-Type", "application/json");
+  headers.set("Cache-Control", "public, max-age=3600");
+  return new Response(head ? null : JSON.stringify(filtered), { headers });
+}
+
+interface CatalogModel {
+  type?: ModelTypeValue;
+}
+
+interface CatalogProvider {
+  models: Record<string, CatalogModel>;
+}
 
 function isHtmlRoute(pathname: string) {
   return (
@@ -160,37 +358,4 @@ function htmlRouteAssetPath(pathname: string) {
       ? pathname.slice(0, -1)
       : pathname;
   return `${normalized}/index.html`;
-}
-
-// Returns a stable lookup key for an IP address.
-// IPv4: full address as /32 (e.g. "203.0.113.45/32").
-// IPv6: the /64 network prefix (e.g. "2001:db8:abcd:1234::/64"). ISPs commonly
-// rotate the lower 64 host bits via SLAAC privacy extensions (RFC 8981), so
-// grouping by /64 collapses those rotations into one key.
-function ipPrefix(ip: string | undefined) {
-  if (!ip) return undefined;
-  if (ip.includes(".") && !ip.includes(":")) return `${ip}/32`;
-  if (!ip.includes(":")) return undefined;
-
-  // Expand "::" to its full form, then keep the first 4 hextets.
-  const [head, tail] = ip.split("::") as [string, string | undefined];
-  const headParts = head ? head.split(":") : [];
-  const tailParts = tail !== undefined ? tail.split(":") : [];
-  const missing = 8 - headParts.length - tailParts.length;
-  if (missing < 0) return undefined;
-  const full = [...headParts, ...new Array(missing).fill("0"), ...tailParts];
-  if (full.length !== 8) return undefined;
-
-  const prefix = full
-    .slice(0, 4)
-    .map((part) => part.toLowerCase().replace(/^0+(?=.)/, ""))
-    .join(":");
-  return `${prefix}::/64`;
-}
-
-function string(value: string | undefined) {
-  if (typeof value === "string") return value;
-  if (typeof value === "number" || typeof value === "boolean")
-    return String(value);
-  return undefined;
 }

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { z } from "zod";
 
-import { AuthoredModel, Provider } from "../src/index.js";
+import { AuthoredModel, AuthoredModelV2, Provider } from "../src/index.js";
 
 type AuthoredModelData = z.infer<typeof AuthoredModel>;
 
@@ -70,6 +70,12 @@ describe("model schema", () => {
     expect(AuthoredModel.safeParse(model).success).toBe(false);
   });
 
+  test("accepts decision model types", () => {
+    const model = baseModel({ type: "decision" });
+
+    expect(AuthoredModel.safeParse(model).success).toBe(true);
+  });
+
   test("accepts calendar-valid model dates", () => {
     for (const field of dateFields) {
       for (const value of [
@@ -131,6 +137,50 @@ describe("provider schema", () => {
   });
 });
 
+describe("v2 API tables", () => {
+  const issues = (api: Record<string, unknown>) => {
+    const result = AuthoredModelV2.safeParse({ id: "m", base_model: "lab/m", api });
+    return result.success ? [] : result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  };
+
+  test("media_input is only allowed on systemone tables", () => {
+    expect(issues({ systemone: { compatibility: { media_input: "state" } } })).toEqual([]);
+    expect(issues({ systemone: { compatibility: { media_input: "root" } } })).toEqual([]);
+    expect(issues({ "chat-completions": { compatibility: { media_input: "state" } } })).toEqual([
+      "api.chat-completions.compatibility.media_input: compatibility.media_input is only allowed on [api.systemone], not [api.chat-completions]",
+    ]);
+  });
+
+  test("max_tokens_field is only allowed on chat-completions tables", () => {
+    expect(issues({ "chat-completions": { compatibility: { max_tokens_field: "max_tokens" } } })).toEqual([]);
+    expect(issues({ messages: { compatibility: { max_tokens_field: "max_tokens" } } })).toEqual([
+      "api.messages.compatibility.max_tokens_field: compatibility.max_tokens_field is only allowed on [api.chat-completions], not [api.messages]",
+    ]);
+  });
+
+  test("recommended_api must name one of the model's tables", () => {
+    const recommended = (api: Record<string, unknown> | undefined, recommended_api: string) => {
+      const result = AuthoredModelV2.safeParse({ id: "m", base_model: "lab/m", api, recommended_api });
+      return result.success ? [] : result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+    };
+    expect(recommended({ "generate-content": {}, interactions: {} }, "interactions")).toEqual([]);
+    expect(recommended({ "generate-content": {}, "chat-completions": {} }, "interactions")).toEqual([
+      'recommended_api: recommended_api = "interactions" must name one of the model\'s [api.*] tables: generate-content, chat-completions',
+    ]);
+    expect(recommended(undefined, "interactions")).toEqual([
+      'recommended_api: recommended_api = "interactions" needs an [api.interactions] table, but the model has no [api.*] tables',
+    ]);
+    expect(recommended({ responses: {} }, "not-a-protocol")).not.toEqual([]);
+  });
+
+  test("reasoning_field is only allowed on chat-completions tables", () => {
+    expect(issues({ "chat-completions": { compatibility: { reasoning_field: "reasoning_content" } } })).toEqual([]);
+    expect(issues({ responses: { compatibility: { reasoning_field: "reasoning_content" } } })).toEqual([
+      "api.responses.compatibility.reasoning_field: compatibility.reasoning_field is only allowed on [api.chat-completions], not [api.responses]",
+    ]);
+  });
+});
+
 function baseModel(overrides: Partial<AuthoredModelData>) {
   return {
     id: "example/model",
@@ -157,3 +207,40 @@ function baseModel(overrides: Partial<AuthoredModelData>) {
     ...overrides,
   };
 }
+
+describe("v2 batch pricing", () => {
+  const issues = (model: Record<string, unknown>) => {
+    const result = AuthoredModelV2.safeParse({ id: "m", base_model: "lab/m", ...model });
+    return result.success ? [] : result.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`);
+  };
+  const batchPrice = { multipliers: [{ when: { batch: { equals: true } }, factor: { text: 0.5 } }] };
+
+  test("a batch price is accepted on a model whose host batches it", () => {
+    expect(issues({ capabilities: { batch: true }, cost: batchPrice })).toEqual([]);
+  });
+
+  test("a batch price needs capabilities.batch, at any depth of the condition", () => {
+    expect(issues({ cost: batchPrice })).toEqual([
+      "capabilities.batch: A batch price (a multiplier or override on `batch`) needs capabilities.batch = true",
+    ]);
+    expect(
+      issues({
+        cost: {
+          multipliers: [{ when: { all: [{ region: { equals: "us" } }, { batch: { equals: true } }] }, factor: 0.5 }],
+        },
+      }),
+    ).toEqual(["capabilities.batch: A batch price (a multiplier or override on `batch`) needs capabilities.batch = true"]);
+  });
+
+  test("a batch price override needs capabilities.batch too", () => {
+    const override = { text: { input: { price: 1, cache: { read: 0.1 }, overrides: [{ when: { batch: { equals: true } }, cache: { read: 1 } }] } } };
+    expect(issues({ cost: override })).toEqual([
+      "capabilities.batch: A batch price (a multiplier or override on `batch`) needs capabilities.batch = true",
+    ]);
+    expect(issues({ capabilities: { batch: true }, cost: override })).toEqual([]);
+  });
+
+  test("the batch condition only takes a boolean", () => {
+    expect(issues({ capabilities: { batch: true }, cost: { multipliers: [{ when: { batch: { equals: "yes" } }, factor: 0.5 }] } })).not.toEqual([]);
+  });
+});

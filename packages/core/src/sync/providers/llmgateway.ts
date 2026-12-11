@@ -5,8 +5,9 @@ import path from "node:path";
 import { describeModel } from "../../describe.js";
 import { inferKimiFamily, ModelFamilyValues } from "../../family.js";
 import { ReasoningOption } from "../../schema.js";
+import { readProviderModel } from "../../translate.js";
 import type { ExistingModel, SyncProvider, SyncedFullModel, SyncedModel } from "../index.js";
-import { factorBaseModel, resolveModelMetadataBaseModel } from "./openrouter.js";
+import { factorBaseModel, modelMetadata, resolveModelMetadataBaseModel } from "./openrouter.js";
 
 const API_ENDPOINT = "https://api.llmgateway.io/v1/models";
 
@@ -31,8 +32,11 @@ const Pricing = z.object({
   prompt: z.string().optional(),
   completion: z.string().optional(),
   internal_reasoning: z.string().optional(),
+  input_audio: z.string().optional(),
   input_cache_read: z.string().optional(),
   input_cache_write: z.string().optional(),
+  // Fraction off the list token prices ("0.5" = half price).
+  discount: z.string().optional(),
 });
 
 const ReasoningEffortOrder = new Map([
@@ -45,6 +49,16 @@ const ReasoningEffortOrder = new Map([
   "max",
   "default",
 ].map((effort, index) => [effort, index]));
+
+// Low to high: v2 files compare effort lists in order, and the catalog lists
+// them in any order.
+function sortEfforts<T extends string>(efforts: T[]) {
+  return [...efforts].sort((a, b) => {
+    const order = (ReasoningEffortOrder.get(a) ?? Number.MAX_SAFE_INTEGER)
+      - (ReasoningEffortOrder.get(b) ?? Number.MAX_SAFE_INTEGER);
+    return order || a.localeCompare(b);
+  });
+}
 
 export const LLMGatewayModel = z.object({
   id: z.string(),
@@ -97,6 +111,12 @@ function textOnly(model: LLMGatewayModel) {
   return output.length === 1 && output[0] === "text";
 }
 
+// The syncs only build text models. A listed model of another kind keeps its
+// hand-authored file as written, and one without a file is skipped silently.
+function keepNonText(model: LLMGatewayModel, v2: Record<string, unknown> | undefined) {
+  return v2 === undefined ? undefined : { id: model.id, v2 };
+}
+
 // The DevPass (LLM Gateway) provider: the gateway's aggregated catalog of root
 // model IDs, auto-routed across upstream providers.
 export const llmgateway = {
@@ -107,23 +127,30 @@ export const llmgateway = {
     return fetchLLMGatewayModels(API_ENDPOINT);
   },
   parseModels(raw) {
-    const data = LLMGatewayResponse.parse(raw).data.filter(textOnly);
+    const all = LLMGatewayResponse.parse(raw).data;
+    const data = all.filter(textOnly);
     // An empty catalog is an upstream fault; syncing it would delete every
     // model file, so fail loudly instead.
     if (data.length === 0) {
       throw new Error("LLM Gateway returned no text models");
     }
-    return data;
+    // Case-insensitive ID conflicts use the last entry, including its original
+    // casing and complete record; never mix metadata from different routes.
+    const text = [...new Map(data.map((model) => [model.id.toLowerCase(), model])).values()];
+    const ids = new Set(text.map((model) => model.id.toLowerCase()));
+    const other = all.filter((model) => !textOnly(model) && !ids.has(model.id.toLowerCase()));
+    return [...text, ...new Map(other.map((model) => [model.id.toLowerCase(), model])).values()];
   },
   translateModel(model, context) {
+    if (!textOnly(model)) return keepNonText(model, context.v2?.(model.id));
     const translated = buildLLMGatewayModel(model, context.existing(model.id));
     if (translated === undefined) {
       return undefined;
     }
-    return { id: model.id, model: translated };
+    return { id: model.id, model: translated, v2Set: reasoningPriceV2Set(model) };
   },
   sourceID(model) {
-    return model.id;
+    return textOnly(model) ? model.id : undefined;
   },
 } satisfies SyncProvider<LLMGatewayModel>;
 
@@ -165,15 +192,16 @@ export const llmgatewayProviders = {
     // llmgateway/custom is the BYO-model placeholder and llmgateway/auto the
     // auto-router; pinning either to a provider is meaningless in this catalog
     // (the aggregated llmgateway provider carries `auto`).
-    const mapped = data.filter((model) => !model.id.startsWith("llmgateway/") && textOnly(model));
-    if (mapped.length === 0) {
+    const mapped = data.filter((model) => !model.id.startsWith("llmgateway/"));
+    if (!mapped.some(textOnly)) {
       throw new Error("LLM Gateway mapped view returned no text models");
     }
-    // Every mapped entry is one specific provider deployment whose single
-    // providers[] mapping drives capabilities and reasoning controls. A kept
+    // Every mapped text entry is one specific provider deployment whose single
+    // providers[] mapping drives capabilities and reasoning controls. A text
     // entry with zero or several mappings would make the builder silently fall
     // back to noisy supported_parameters / sibling defaults, so fail loudly.
-    const malformed = mapped.filter((model) => model.providers?.length !== 1);
+    // Non-text entries never reach the builder, so they aren't checked.
+    const malformed = mapped.filter((model) => textOnly(model) && model.providers?.length !== 1);
     if (malformed.length > 0) {
       throw new Error(
         `LLM Gateway mapped view returned entries without exactly one provider mapping: ${
@@ -184,14 +212,15 @@ export const llmgatewayProviders = {
     return mapped;
   },
   translateModel(model, context) {
+    if (!textOnly(model)) return keepNonText(model, context.v2?.(model.id));
     const translated = buildLLMGatewayMappedModel(model, context.existing(model.id));
     if (translated === undefined) {
       return undefined;
     }
-    return { id: model.id, model: translated, header: toggleHeader(translated) };
+    return { id: model.id, model: translated, header: toggleHeader(translated), v2Set: reasoningPriceV2Set(model) };
   },
   sourceID(model) {
-    return model.id;
+    return textOnly(model) ? model.id : undefined;
   },
 } satisfies SyncProvider<LLMGatewayModel>;
 
@@ -207,11 +236,32 @@ function price(value: string | undefined) {
     : undefined;
 }
 
+type GatewayPricing = z.infer<typeof Pricing>;
+
+// The gateway reports list prices plus a `discount` fraction; the real token
+// price is list * (1 - discount). Per-request and web search fees are not
+// covered, and are not read here.
+function tokenPrice(pricing: GatewayPricing, key: Exclude<keyof GatewayPricing, "discount">) {
+  const list = price(pricing[key]);
+  if (list === undefined) return undefined;
+  const discount = Number(pricing.discount ?? 0);
+  if (!Number.isFinite(discount) || discount <= 0 || discount >= 1) return list;
+  return Math.round(list * (1 - discount) * 1_000_000) / 1_000_000;
+}
+
 // Cache/reasoning prices are reported as "0" when the gateway has no data; treat
 // those as unknown so we never downgrade a hand-authored value to zero.
-function nonZeroPrice(value: string | undefined) {
-  const result = price(value);
+function nonZeroPrice(pricing: GatewayPricing, key: Exclude<keyof GatewayPricing, "discount">) {
+  const result = tokenPrice(pricing, key);
   return result !== undefined && result > 0 ? result : undefined;
+}
+
+// v1 leaves out the reasoning price of a model without reasoning, so v2 takes it
+// directly: reasoning tokens are billed whenever the model reasons.
+function reasoningPriceV2Set(model: LLMGatewayModel) {
+  if (tokenPrice(model.pricing, "prompt") === undefined || tokenPrice(model.pricing, "completion") === undefined) return undefined;
+  const reasoning = nonZeroPrice(model.pricing, "internal_reasoning");
+  return { "cost.text.output.reasoning": (current: unknown) => reasoning ?? current };
 }
 
 type Modality = "text" | "audio" | "image" | "video" | "pdf";
@@ -240,6 +290,14 @@ function deploymentModalities(model: LLMGatewayModel, vision: boolean | undefine
   };
 }
 
+// `vision` only covers images: a deployment without vision still takes
+// attachments when it serves audio or video input (e.g. transcription), and
+// v2 derives attachment from the input modalities.
+function deploymentAttachment(model: LLMGatewayModel, vision: boolean | undefined) {
+  if (vision === undefined) return undefined;
+  return vision || deploymentModalities(model, false).input.some((value) => value !== "text");
+}
+
 const MODELS_DIR = path.join(import.meta.dirname, "..", "..", "..", "..", "..", "models");
 const AGGREGATED_MODELS_DIR = path.join(import.meta.dirname, "..", "..", "..", "..", "..", "providers", "llmgateway", "models");
 const canonicalOutputLimitByID = new Map<string, number | undefined>();
@@ -261,7 +319,7 @@ function siblingCuration(rootID: string): SiblingCuration {
   if (curation === undefined) {
     const filePath = path.join(AGGREGATED_MODELS_DIR, `${rootID}.toml`);
     const authored = existsSync(filePath)
-      ? Bun.TOML.parse(readFileSync(filePath, "utf8")) as SiblingCuration & {
+      ? readProviderModel(filePath) as SiblingCuration & {
           cost?: { tiers?: NonNullable<SyncedFullModel["cost"]>["tiers"] };
         }
       : undefined;
@@ -288,6 +346,20 @@ function canonicalOutputLimit(modelID: string) {
   return canonicalOutputLimitByID.get(modelID);
 }
 
+// A factored file's resolved limit carries the lab's input. When the host serves
+// less context than that input, the file omits the lab's input instead of
+// inheriting one larger than its context. An input of the file's own (one that
+// differs from the lab's) is kept as authored, capped at the served context by
+// factorBaseModel.
+function inheritedInput(baseModel: string, existing: ExistingModel, context: number | undefined) {
+  const input = existing.limit?.input;
+  const labInput = (modelMetadata(baseModel).limit as { input?: number } | undefined)?.input;
+  if (input === undefined || input !== labInput || context === undefined || input <= context) {
+    return { input, omit: existing.base_model_omit };
+  }
+  return { input: undefined, omit: [...new Set([...(existing.base_model_omit ?? []), "limit.input"])] };
+}
+
 function resolveLLMGatewayBaseModel(model: LLMGatewayModel, modelID = model.id) {
   const alias = BASE_MODEL_ALIASES[modelID];
   if (alias !== undefined) return alias;
@@ -308,7 +380,7 @@ function inferFamily(model: LLMGatewayModel, name: string) {
       if (family === "o") {
         return new RegExp(`(^|[^a-z0-9])${value}(?=\\d|$|[^a-z0-9])`).test(target);
       }
-      return new RegExp(`(^|[^a-z0-9])${value}(?=$|[^a-z0-9])`).test(target);
+      return new RegExp(`(^|[^a-z0-9])${value}(?=$|[^a-z0-9.]|\\.(?!\\d))`).test(target);
     });
 }
 
@@ -316,8 +388,8 @@ export function buildLLMGatewayModel(
   model: LLMGatewayModel,
   existing: ExistingModel | undefined,
 ): SyncedModel | undefined {
-  const prompt = price(model.pricing.prompt);
-  const completion = price(model.pricing.completion);
+  const prompt = tokenPrice(model.pricing, "prompt");
+  const completion = tokenPrice(model.pricing, "completion");
   const reasoning = model.supported_parameters.includes("reasoning")
     || model.supported_parameters.includes("include_reasoning");
   const reasoningOptions = llmGatewayReasoningOptions(model, existing);
@@ -340,9 +412,9 @@ export function buildLLMGatewayModel(
     ? {
         input: prompt,
         output: completion,
-        reasoning: reasoning ? nonZeroPrice(model.pricing.internal_reasoning) ?? existing?.cost?.reasoning : existing?.cost?.reasoning,
-        cache_read: nonZeroPrice(model.pricing.input_cache_read) ?? existing?.cost?.cache_read,
-        cache_write: nonZeroPrice(model.pricing.input_cache_write) ?? existing?.cost?.cache_write,
+        reasoning: reasoning ? nonZeroPrice(model.pricing, "internal_reasoning") ?? existing?.cost?.reasoning : existing?.cost?.reasoning,
+        cache_read: nonZeroPrice(model.pricing, "input_cache_read") ?? existing?.cost?.cache_read,
+        cache_write: nonZeroPrice(model.pricing, "input_cache_write") ?? existing?.cost?.cache_write,
         tiers: existing?.cost?.tiers,
       }
     : existing?.cost;
@@ -359,14 +431,18 @@ export function buildLLMGatewayModel(
   // Existing factored model: refresh cost + limit, keep every authored override
   // as-is (undefined fields keep inheriting the base model).
   if (existing?.base_model !== undefined) {
+    const inherited = inheritedInput(existing.base_model, existing, context);
     const factoredLimit = {
       context,
-      input: existing.limit?.input,
+      input: inherited.input,
       output: existing.limit?.output ?? context,
     };
     return factorBaseModel(
       existing.base_model,
       {
+        // LLM Gateway's display name stays as an override where it differs
+        // from the lab (factorBaseModel drops it when equal).
+        name: existing.name,
         attachment: existing.attachment,
         description: existing.description ?? describeModel({
           id: model.id,
@@ -386,13 +462,14 @@ export function buildLLMGatewayModel(
         structured_output: existing.structured_output,
         status: existing.status,
         interleaved: existing.interleaved,
-        knowledge: existing.knowledge,
+        // Model facts (family, dates, knowledge, open_weights) come from the
+        // lab file; a base_model file never carries them.
         modalities: existing.modalities,
         limit: factoredLimit,
         cost,
       },
       factoredLimit,
-      existing.base_model_omit,
+      inherited.omit,
     );
   }
 
@@ -444,8 +521,15 @@ export function buildLLMGatewayModel(
   // gateway's capability/modality data is too noisy to author standalone.
   const canonical = resolveLLMGatewayBaseModel(model);
   if (canonical !== undefined) {
-    const factoredLimit = { context, input: undefined, output: undefined };
+    const factoredLimit = {
+      context,
+      input: undefined,
+      // Inherit the base's output; fall back to context only when the base
+      // declares none (output is required downstream).
+      output: canonicalOutputLimit(canonical) !== undefined ? undefined : context,
+    };
     return factorBaseModel(canonical, {
+      name: model.name,
       reasoning_options: reasoningOptions,
       limit: factoredLimit,
       cost,
@@ -500,8 +584,8 @@ export function buildLLMGatewayMappedModel(
   // supported_parameters are too noisy to trust.
   const mapping = model.providers?.[0];
   const rootID = model.id.split("/").slice(1).join("/");
-  const prompt = price(model.pricing.prompt);
-  const completion = price(model.pricing.completion);
+  const prompt = tokenPrice(model.pricing, "prompt");
+  const completion = tokenPrice(model.pricing, "completion");
   // The mapping's flag stays authoritative on resyncs too, so the written
   // reasoning boolean and the reasoning_options derived from it always move
   // together; prior curation only fills in when the mapping is silent, then
@@ -516,7 +600,7 @@ export function buildLLMGatewayMappedModel(
   const deploymentOptions = mapping?.reasoning_efforts?.length
     ? mapping.reasoning_efforts.length === 1 && mapping.reasoning_efforts[0] === "none"
       ? [{ type: "toggle" as const }]
-      : [{ type: "effort" as const, values: mapping.reasoning_efforts }]
+      : [{ type: "effort" as const, values: sortEfforts(mapping.reasoning_efforts) }]
     : undefined;
   // Deployment-declared efforts own the effort/toggle surface; curation falls
   // back from non-empty options on this file to the aggregated llmgateway
@@ -551,9 +635,10 @@ export function buildLLMGatewayMappedModel(
     ? {
         input: prompt,
         output: completion,
-        reasoning: reasoning ? nonZeroPrice(model.pricing.internal_reasoning) ?? existing?.cost?.reasoning : existing?.cost?.reasoning,
-        cache_read: nonZeroPrice(model.pricing.input_cache_read) ?? existing?.cost?.cache_read,
-        cache_write: nonZeroPrice(model.pricing.input_cache_write) ?? existing?.cost?.cache_write,
+        reasoning: reasoning ? nonZeroPrice(model.pricing, "internal_reasoning") ?? existing?.cost?.reasoning : existing?.cost?.reasoning,
+        cache_read: nonZeroPrice(model.pricing, "input_cache_read") ?? existing?.cost?.cache_read,
+        cache_write: nonZeroPrice(model.pricing, "input_cache_write") ?? existing?.cost?.cache_write,
+        input_audio: nonZeroPrice(model.pricing, "input_audio") ?? existing?.cost?.input_audio,
         // The gateway API does not expose context pricing tiers, so authored
         // tiers stick and new files seed from the aggregated sibling's curated
         // tiers rather than silently under-stating long-context pricing.
@@ -581,9 +666,10 @@ export function buildLLMGatewayMappedModel(
   if (existing?.base_model !== undefined) {
     // Mirror the brand-new factored path: without a served or authored output,
     // keep inheriting the base's output rather than stamping context over it.
+    const inherited = inheritedInput(existing.base_model, existing, context);
     const factoredLimit = {
       context,
-      input: existing.limit?.input,
+      input: inherited.input,
       output: servedOutput ?? (canonicalOutputLimit(existing.base_model) !== undefined ? undefined : context),
     };
     // Deployment capability flags keep their create-path authority on
@@ -594,7 +680,7 @@ export function buildLLMGatewayMappedModel(
       existing.base_model,
       {
         name: existing.name ?? model.name,
-        attachment: mapping?.vision ?? existing.attachment,
+        attachment: deploymentAttachment(model, mapping?.vision) ?? existing.attachment,
         // No describeModel fallback: synthesizing a description here would
         // stamp a sticky generic override on every name-pinned factored entry;
         // leaving it unset keeps inheriting the lab text from the base.
@@ -619,7 +705,7 @@ export function buildLLMGatewayMappedModel(
         cost,
       },
       factoredLimit,
-      existing.base_model_omit,
+      inherited.omit,
     );
   }
 
@@ -634,7 +720,7 @@ export function buildLLMGatewayMappedModel(
       throw new Error(`LLM Gateway mapped entry ${model.id} has no usable context to author`);
     }
     const resolved = {
-      attachment: mapping?.vision ?? existing.attachment ?? false,
+      attachment: deploymentAttachment(model, mapping?.vision) ?? existing.attachment ?? false,
       tool_call: mapping?.tools ?? existing.tool_call ?? false,
       structured_output: model.structured_outputs ?? existing.structured_output,
       // Same bidirectional vision rule as the factored path; with no base to
@@ -693,7 +779,7 @@ export function buildLLMGatewayMappedModel(
     };
     return factorBaseModel(canonical, {
       name: model.name,
-      attachment: mapping?.vision,
+      attachment: deploymentAttachment(model, mapping?.vision),
       reasoning: mapping?.reasoning,
       reasoning_options: reasoningOptions,
       interleaved,
@@ -731,7 +817,7 @@ export function buildLLMGatewayMappedModel(
     family: inferFamily(model, model.name),
     release_date: dateFromTimestamp(model.created),
     last_updated: dateFromTimestamp(model.created),
-    attachment: mapping?.vision ?? input.some((value) => value !== "text"),
+    attachment: deploymentAttachment(model, mapping?.vision) ?? input.some((value) => value !== "text"),
     reasoning,
     reasoning_options: reasoningOptions,
     interleaved,
@@ -749,17 +835,18 @@ function llmGatewayReasoningOptions(
   model: LLMGatewayModel,
   existing: ExistingModel | undefined,
 ): SyncedFullModel["reasoning_options"] {
+  // A curated toggle marks a hand-authored native control set (the upstream's
+  // on/off switch plus its own effort levels). The union of per-mapping
+  // efforts is not a set every route accepts (the gateway forwards efforts
+  // as-is and unsupported values fail upstream), so it never replaces them.
+  if (existing?.reasoning_options?.some((option) => option.type === "toggle")) {
+    return existing.reasoning_options;
+  }
   const advertised = new Set((model.providers ?? []).flatMap((provider) => provider.reasoning_efforts ?? []));
   if (advertised.size === 0) return undefined;
 
-  const efforts = [...advertised].sort((a, b) => {
-    const order = (ReasoningEffortOrder.get(a) ?? Number.MAX_SAFE_INTEGER)
-      - (ReasoningEffortOrder.get(b) ?? Number.MAX_SAFE_INTEGER);
-    return order || a.localeCompare(b);
-  });
-  const preserved = existing?.reasoning_options?.filter((option) =>
-    option.type !== "effort" && !(option.type === "toggle" && advertised.has("none"))
-  ) ?? [];
+  const efforts = sortEfforts([...advertised]);
+  const preserved = existing?.reasoning_options?.filter((option) => option.type !== "effort") ?? [];
   return [
     ...preserved,
     ReasoningOption.parse({ type: "effort", values: efforts }),

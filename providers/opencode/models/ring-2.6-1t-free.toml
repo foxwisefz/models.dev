@@ -1,28 +1,26 @@
+# Effort: reasoning_effort = high|xhigh on Chat Completions, default high (https://developer.ant-ling.com/en/docs/tutorials/effort/);
+#   Zen passes requests through (not re-verified: deprecated, and the free tier only serves OpenCode clients).
+schema = 2
+base_model = "inclusionai/ring-2.6-1t"
 name = "Ring 2.6 1T Free"
 description = "Legacy model retained for compatibility with older integrations"
-family = "ring-1t-free"
-release_date = "2026-05-08"
-last_updated = "2026-05-08"
-attachment = false
-reasoning = true
-reasoning_options = []
-temperature = true
+family = "ring-free"
 knowledge = "2025-06"
-tool_call = true
-open_weights = true
 status = "deprecated"
 
-[interleaved]
-field = "reasoning_content"
-
-[cost]
-input = 0.00
-output = 0.00
+[capabilities]
+reasoning = { supported = true, effort = ["high", "xhigh"], default = { type = "effort", value = "high" } }
 
 [limit]
 context = 262_000
 output = 66_000
 
-[modalities]
-input = ["text"]
-output = ["text"]
+[api.chat-completions]
+base_url = "https://opencode.ai/inference/openai/v1"
+compatibility = { reasoning_field = "reasoning_content" }
+
+[cost.text.input]
+price = 0
+
+[cost.text.output]
+price = 0

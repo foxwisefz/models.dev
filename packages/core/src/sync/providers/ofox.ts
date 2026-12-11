@@ -4,14 +4,40 @@ import type { ExistingModel, SyncProvider, SyncedModel } from "../index.js";
 
 const API_ENDPOINT = "https://api.ofox.ai/v2/models/catalog?include=provider_price&limit=500";
 
+// Routing aliases (2026-12-03): each `ofox/*` row repeats a lab-named row we already carry, with the
+// same description, prices, context, max output and release date, pinned to one of that row's
+// upstreams (`supported_provider_types`). https://ofox.ai/models/ofox/glm-5.3 vs https://ofox.ai/models/z-ai/glm-5.3.
+export const ROUTING_ALIASES = new Set([
+  "ofox/deepseek-v4-pro", // deepseek/deepseek-v4-pro-0813, volcengine
+  "ofox/deepseek-v4.1-flash", // deepseek/deepseek-v4.1-flash, volcengine
+  "ofox/glm-5.3", // z-ai/glm-5.3, openai
+  "ofox/kimi-k3", // moonshotai/kimi-k3, openai
+  "ofox/kimi-k3.1-pro", // moonshotai/kimi-k3.1-pro, openai
+]);
+
+const Price = z.union([z.string(), z.number()]);
+
+const ContextPriceTier = z
+  .object({
+    threshold_tokens: z.number().int().positive(),
+    input: Price.optional(),
+    output: Price.optional(),
+    cache_read: Price.optional(),
+    cache_write: Price.optional(),
+    cache_write_5m: Price.optional(),
+  })
+  .passthrough();
+
 const Pricing = z
   .object({
     input: z.string().optional(),
     output: z.string().optional(),
+    audio: z.string().optional(),
     input_cache_read: z.string().optional(),
     input_cache_write: z.string().optional(),
     input_cache_write_5m: z.string().optional(),
     input_cache_write_1h: z.string().optional(),
+    context_price_tiers: z.array(ContextPriceTier).optional(),
   })
   .passthrough();
 
@@ -58,7 +84,7 @@ export const ofox = {
   trackMissingModels: true,
   deleteMissing: false,
   sourceID(model) {
-    return model.mode === "chat" ? model.id : undefined;
+    return model.mode === "chat" && !ROUTING_ALIASES.has(model.id) ? model.id : undefined;
   },
   missingNotice(paths) {
     return paths.map(
@@ -73,10 +99,13 @@ export const ofox = {
     return response.json();
   },
   parseModels(raw) {
-    return OfoxResponse.parse(raw).data;
+    const models = OfoxResponse.parse(raw).data;
+    const ignored = models.filter((model) => ROUTING_ALIASES.has(model.id)).map((model) => model.id);
+    if (ignored.length > 0) console.log(`ofox: ignored ${ignored.length} routing aliases: ${ignored.join(", ")}`);
+    return models;
   },
   translateModel(model, context) {
-    if (model.mode !== "chat") return undefined;
+    if (model.mode !== "chat" || ROUTING_ALIASES.has(model.id)) return undefined;
     const authored = context.authored(model.id);
     if (authored === undefined) return undefined;
     return {
@@ -86,8 +115,8 @@ export const ofox = {
   },
 } satisfies SyncProvider<OfoxModel>;
 
-/** Ofox prices are $/token decimal strings; catalog omits zero-value fields. */
-function price(value: string | undefined) {
+/** Ofox prices are $/token (decimal strings, or numbers in tiers); catalog omits zero-value fields. */
+function price(value: string | number | undefined) {
   if (value === undefined) return undefined;
   const number = Number(value);
   if (!Number.isFinite(number) || number <= 0) return undefined;
@@ -107,6 +136,14 @@ export function buildOfoxModel(model: OfoxModel, authored: ExistingModel): Synce
   const output = price(pricing?.output);
   const cacheRead = price(pricing?.input_cache_read);
   const cacheWrite = price(pricing?.input_cache_write) ?? price(pricing?.input_cache_write_5m);
+  // Prompts over `threshold_tokens` bill every token at the tier's prices.
+  const tiers = pricing?.context_price_tiers?.map((tier) => ({
+    tier: { type: "context" as const, size: tier.threshold_tokens },
+    input: price(tier.input) ?? 0,
+    output: price(tier.output) ?? 0,
+    cache_read: price(tier.cache_read),
+    cache_write: price(tier.cache_write) ?? price(tier.cache_write_5m),
+  }));
   const cost =
     input !== undefined || output !== undefined
       ? {
@@ -115,6 +152,8 @@ export function buildOfoxModel(model: OfoxModel, authored: ExistingModel): Synce
           output: output ?? 0,
           cache_read: cacheRead,
           cache_write: cacheWrite,
+          input_audio: price(pricing?.audio),
+          tiers: tiers?.length ? tiers : undefined,
         }
       : authored.cost;
 

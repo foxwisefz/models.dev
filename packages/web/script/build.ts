@@ -1,6 +1,20 @@
 #!/usr/bin/env bun
 
-import { RenderedPages, Providers, Models, renderDocument } from "../src/render";
+import { RenderedPages, Providers, Models, SearchIndexJson, renderDocument } from "../src/render";
+import {
+  buildCatalogIndexV2,
+  buildProviderShardsV2,
+  filterCatalogByModelType,
+  filterProvidersByModelType,
+  generateV2,
+  MODEL_TYPES,
+  optInSets,
+  optInSuffix,
+  PREBUILT_TYPE_SETS,
+  providerView,
+  typeSetSuffix,
+  type ModelTypeFilter,
+} from "@models.dev/core";
 import fs from "fs/promises";
 import path from "path";
 
@@ -74,15 +88,58 @@ for (const [route, rendered] of RenderedPages) {
   await Bun.write(filePath, renderDocument(template, rendered));
 }
 
-await Bun.write("./dist/api.json", JSON.stringify(Providers));
-await Bun.write(
-  "./dist/catalog.json",
-  JSON.stringify({ models: Models, providers: Providers }),
-);
-await Bun.write("./dist/models.json", JSON.stringify(Models));
+await Bun.write("./dist/search-index.json", SearchIndexJson);
 
-await fs.rename("./dist/api.json", "./dist/_api.json");
-await fs.rename("./dist/catalog.json", "./dist/_catalog.json");
-await fs.rename("./dist/models.json", "./dist/_models.json");
+const catalog = { models: Models, providers: Providers };
+const variants: Array<[suffix: string, filter: ModelTypeFilter]> = [
+  ["", "default"],
+  ["-all", "all"],
+  ...MODEL_TYPES.map((type) => [`-${type}`, [type]] as const),
+];
+
+const providersV2 = await generateV2(providersDir);
+
+for (const [suffix, filter] of variants) {
+  const filtered = filterCatalogByModelType(catalog, filter);
+  await Bun.write(`./dist/_api${suffix}.json`, JSON.stringify(filtered.providers));
+  await Bun.write(`./dist/_models${suffix}.json`, JSON.stringify(filtered.models));
+  await Bun.write(`./dist/_catalog${suffix}.json`, JSON.stringify(filtered));
+  // v2 returns every model by default.
+  for (const included of optInSets()) {
+    await Bun.write(
+      `./dist/_experimental_v2.0_api${optInSuffix(included)}${suffix}.json`,
+      JSON.stringify(
+        filterProvidersByModelType(
+          providerView(providersV2, included),
+          filter === "default" ? "all" : filter,
+        ),
+      ),
+    );
+  }
+}
+
+// Stopgap prebuilt v2 files for the multi-type queries opencode clients send.
+for (const types of PREBUILT_TYPE_SETS) {
+  const filtered = filterProvidersByModelType(providersV2, [...types]);
+  for (const included of optInSets()) {
+    await Bun.write(
+      `./dist/_experimental_v2.0_api${optInSuffix(included)}${typeSetSuffix(types)}.json`,
+      JSON.stringify(providerView(filtered, included)),
+    );
+  }
+}
+
+// Per-provider static v2 shards and opt-in-aware manifest files.
+const shardsV2 = buildProviderShardsV2(providersV2);
+await fs.mkdir("./dist/experimental/v2.0/providers", { recursive: true });
+for (const shard of Object.values(shardsV2)) {
+  await Bun.write(`./dist/experimental/v2.0/providers/${shard.id}.json`, shard.json);
+}
+for (const included of optInSets()) {
+  await Bun.write(
+    `./dist/_experimental_v2.0_index${optInSuffix(included)}.json`,
+    JSON.stringify(buildCatalogIndexV2(providerView(shardsV2, included))),
+  );
+}
 
 await fs.rm("./dist/index.html", { force: true });
