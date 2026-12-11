@@ -1017,6 +1017,8 @@ export function formatToml(model: z.infer<typeof SyncedAuthoredModel>) {
     if (model.cost.cache_write !== undefined) {
       lines.push(`cache_write = ${formatNumber(model.cost.cache_write)}`);
     }
+    if (model.cost.input_image !== undefined) lines.push(`input_image = ${formatNumber(model.cost.input_image)}`);
+    if (model.cost.input_video !== undefined) lines.push(`input_video = ${formatNumber(model.cost.input_video)}`);
     if (model.cost.input_audio !== undefined) {
       lines.push(`input_audio = ${formatNumber(model.cost.input_audio)}`);
     }
@@ -1032,6 +1034,8 @@ export function formatToml(model: z.infer<typeof SyncedAuthoredModel>) {
       if (tier.input !== undefined) lines.push(`input = ${formatNumber(tier.input)}`);
       if (tier.output !== undefined) lines.push(`output = ${formatNumber(tier.output)}`);
       if (tier.reasoning !== undefined) lines.push(`reasoning = ${formatNumber(tier.reasoning)}`);
+      if (tier.input_image !== undefined) lines.push(`input_image = ${formatNumber(tier.input_image)}`);
+      if (tier.input_video !== undefined) lines.push(`input_video = ${formatNumber(tier.input_video)}`);
       if (tier.cache_read !== undefined) lines.push(`cache_read = ${formatNumber(tier.cache_read)}`);
       if (tier.cache_write !== undefined) lines.push(`cache_write = ${formatNumber(tier.cache_write)}`);
     }

@@ -51,6 +51,10 @@ export interface Cost {
   cache_read?: number
   /** Cache write price, USD per 1M tokens. */
   cache_write?: number
+  /** Image input price, USD per 1M tokens. */
+  input_image?: number
+  /** Video input price, USD per 1M tokens. */
+  input_video?: number
   /** Audio input price, USD per 1M tokens. */
   input_audio?: number
   /** Audio output price, USD per 1M tokens. */

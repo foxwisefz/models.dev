@@ -81,6 +81,8 @@ const Cost = z.object({
     .number()
     .min(0, "Cache write price cannot be negative")
     .optional(),
+  input_image: z.number().min(0, "Image input price cannot be negative").optional(),
+  input_video: z.number().min(0, "Video input price cannot be negative").optional(),
   input_audio: z
     .number()
     .min(0, "Audio input price cannot be negative")

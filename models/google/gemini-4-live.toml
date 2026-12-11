@@ -1,0 +1,20 @@
+# https://ai.google.dev/gemini-api/docs/models/gemini-4-live
+# https://ai.google.dev/gemini-api/docs/changelog
+name = "Gemini 4 Live"
+description = "Real-time multimodal voice model with configurable thinking levels, proactive video, and function calling."
+family = "gemini"
+release_date = "2026-12-02"
+last_updated = "2026-12-02"
+attachment = true
+reasoning = true
+tool_call = true
+structured_output = false
+open_weights = false
+
+[limit]
+context = 131_072
+output = 65_536
+
+[modalities]
+input = ["text", "image", "audio", "video"]
+output = ["text", "audio"]

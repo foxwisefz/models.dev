@@ -12,6 +12,7 @@ import {
   capabilitySummary,
   costSummary,
   escapeHtml,
+  formatCost,
   formatNumber,
   knowledgeText,
   renderModalityIcon,
@@ -1177,6 +1178,15 @@ function ProviderModelsTable(props: {
               </td>
               <td data-sort={sortNumber(entry.model.cost?.input)}>
                 {costSummary(entry.model.cost?.input, entry.model.cost?.output)}
+                {(entry.model.cost?.input_audio !== undefined || entry.model.cost?.output_audio !== undefined) && (
+                  <span class="subtle">Audio in / out: {costSummary(entry.model.cost.input_audio, entry.model.cost.output_audio)}</span>
+                )}
+                {entry.model.cost?.input_image !== undefined && (
+                  <span class="subtle">Image in: {formatCost(entry.model.cost.input_image)}</span>
+                )}
+                {entry.model.cost?.input_video !== undefined && (
+                  <span class="subtle">Video in: {formatCost(entry.model.cost.input_video)}</span>
+                )}
               </td>
               <td data-sort={booleanText(entry.model.reasoning)}>
                 {booleanText(entry.model.reasoning)}
